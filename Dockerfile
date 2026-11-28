@@ -1127,7 +1127,7 @@ async def create_session(username, password):
     process = await conn.create_process(
         term_type="xterm-256color", term_size=(120, 35), encoding="utf-8"
     )
-    token = secrets.token_urlsafe(32)
+    token = secrets.token_hex(16)
     session = TerminalSession(token, conn, process, username)
     SESSIONS[token] = session
     session.reader_task = asyncio.create_task(session.read_output())
@@ -1285,7 +1285,7 @@ import time
 import queue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-LINK_SECRET = os.environ.get("IVT_LINK_SECRET", "default-secret")
+LINK_SECRET = os.environ.get("LINK_SECRET", "default-secret")
 LINK_PORT = int(os.environ.get("LINK_PORT", 8081))
 STALE_AFTER = 90
 
@@ -1468,11 +1468,26 @@ EXPOSE 22 8080 8081
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -sf http://127.0.0.1:8080/health || exit 1
 
+# ==========================================
+# ENTRYPOINT (FIXED)
+# ==========================================
+# Was: 'exec /ivt/os/init "$@"' — that forked api.py under a bash PID 1
+#      which never reaped children, leaving port 8080 intermittently unbound
+#      and triggering Coolify's "Application port could not be opened".
+#
+# Now: api.py is PID 1 directly.  sshd and ivt-link-master start as
+#      background children of the shell, which then execs into api.py.
+#      No fork, no zombie, no restart gap, port bound once and kept bound.
+
 RUN printf '%s\n' \
   '#!/bin/sh' \
+  'set -e' \
   'echo "[ivt] container starting..."' \
-  'mkdir -p /run/sshd /var/run/sshd' \
-  'exec /ivt/os/init "$@"' \
+  'mkdir -p /run/sshd /var/run/sshd /home/container/.ivt/log' \
+  'ssh-keygen -A >/dev/null 2>&1 || true' \
+  '/usr/sbin/sshd' \
+  '/opt/ivt-venv/bin/python /ivt/os/ivt-link-master.py > /home/container/.ivt/log/ivt-link-master.log 2>&1 &' \
+  'exec /opt/ivt-venv/bin/python /ivt/os/api.py' \
   > /entrypoint.sh && chmod +x /entrypoint.sh
 
 ENTRYPOINT ["/entrypoint.sh"]
