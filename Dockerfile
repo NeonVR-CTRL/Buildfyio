@@ -45,7 +45,7 @@ RUN mkdir -p \
       /etc/systemd/system /lib/systemd/system /run/systemd /run/sshd /var/run/sshd
 
 # ==========================================
-# IVT FAKE SYSTEMD INIT
+# IVT FAKE SYSTEMD INIT  (permission-safe)
 # ==========================================
 
 RUN cat > /ivt/os/init << 'INITEOF'
@@ -58,16 +58,23 @@ TARGETS=/etc/ivt/targets
 LOG=/home/container/.ivt/log
 TARGET_FILE=/etc/ivt/default.target
 
-mkdir -p "$RUN_DIR"/{ctrl,pids,state,manual,link} "$LOG" /run/sshd /var/run/sshd
+# --- permission-safe bootstrap -------------------------------------------
+# If a volume is mounted over /home/container/.ivt (Coolify/K8s do this),
+# the mounted dir can be owned by root or a different UID and we lose write
+# access.  Never let that crash the init: fall back gracefully.
+mkdir -p "$RUN_DIR"/{ctrl,pids,state,manual,link} "$LOG" /run/sshd /var/run/sshd 2>/dev/null || true
+chmod -R 777 /home/container/.ivt 2>/dev/null || true
+
 ssh-keygen -A >/dev/null 2>&1 || true
-cat /proc/sys/kernel/random/uuid > "$RUN_DIR/machine-id" || true
-cat /proc/sys/kernel/random/uuid > "$RUN_DIR/boot-id"
-date +%s > "$RUN_DIR/boottime"
+cat /proc/sys/kernel/random/uuid > "$RUN_DIR/machine-id" 2>/dev/null || true
+cat /proc/sys/kernel/random/uuid > "$RUN_DIR/boot-id"    2>/dev/null || true
+date +%s > "$RUN_DIR/boottime" 2>/dev/null || true
+# ------------------------------------------------------------------------
 
 declare -A PIDS=()
 declare -A RESTART=()
 
-log_system() { echo "$(date -Is) $*" >> "$LOG/system.log"; }
+log_system() { echo "$(date -Is) $*" >> "$LOG/system.log" 2>/dev/null || true; }
 
 get_value() {
   local file="$1" section="$2" key="$3"
@@ -100,11 +107,11 @@ service_start() {
   local pidfile="$RUN_DIR/pids/$name.pid"
 
   if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
-    echo "running" > "$RUN_DIR/state/$name"
+    echo "running" > "$RUN_DIR/state/$name" 2>/dev/null || true
     return 0
   fi
 
-  rm -f "$RUN_DIR/manual/$name"
+  rm -f "$RUN_DIR/manual/$name" 2>/dev/null || true
 
   local execstart workdir restart restartsec env_file env_vars
   execstart=$(get_value "$unitfile" Service ExecStart)
@@ -118,11 +125,11 @@ service_start() {
   restartsec="${restartsec:-1}"
 
   if [[ -z "$execstart" ]]; then
-    echo "failed" > "$RUN_DIR/state/$name"
+    echo "failed" > "$RUN_DIR/state/$name" 2>/dev/null || true
     return 1
   fi
 
-  echo "starting" > "$RUN_DIR/state/$name"
+  echo "starting" > "$RUN_DIR/state/$name" 2>/dev/null || true
 
   (
     set +e
@@ -144,8 +151,8 @@ service_start() {
   ) &
 
   local pid=$!
-  echo "$pid" > "$pidfile"
-  echo "running" > "$RUN_DIR/state/$name"
+  echo "$pid" > "$pidfile" 2>/dev/null || true
+  echo "running" > "$RUN_DIR/state/$name" 2>/dev/null || true
   PIDS[$pid]="$name"
   RESTART[$name]="$restart:$restartsec"
   log_system "started $name pid=$pid"
@@ -154,7 +161,7 @@ service_start() {
 service_stop() {
   local name="$1"
   local pidfile="$RUN_DIR/pids/$name.pid"
-  touch "$RUN_DIR/manual/$name"
+  touch "$RUN_DIR/manual/$name" 2>/dev/null || true
 
   if [[ -f "$pidfile" ]]; then
     local pid
@@ -169,10 +176,10 @@ service_stop() {
       kill_tree "$pid" KILL
       unset "PIDS[$pid]" 2>/dev/null || true
     fi
-    rm -f "$pidfile"
+    rm -f "$pidfile" 2>/dev/null || true
   fi
 
-  echo "stopped" > "$RUN_DIR/state/$name"
+  echo "stopped" > "$RUN_DIR/state/$name" 2>/dev/null || true
   log_system "stopped $name"
 }
 
@@ -190,9 +197,9 @@ main() {
   target=$(cat "$TARGET_FILE" 2>/dev/null || echo "default")
   local fifo="$RUN_DIR/ctrl/control.fifo"
 
-  rm -f "$fifo"
-  mkfifo "$fifo"
-  exec 3<>"$fifo"
+  rm -f "$fifo" 2>/dev/null || true
+  mkfifo "$fifo" 2>/dev/null || true
+  exec 3<>"$fifo" 2>/dev/null || true
 
   log_system "IVT-D MASTER starting target=$target"
 
@@ -216,10 +223,10 @@ main() {
       if ! kill -0 "$pid" 2>/dev/null; then
         name="${PIDS[$pid]}"
         unset "PIDS[$pid]" 2>/dev/null || true
-        rm -f "$RUN_DIR/pids/$name.pid"
+        rm -f "$RUN_DIR/pids/$name.pid" 2>/dev/null || true
 
         if [[ -f "$RUN_DIR/manual/$name" ]]; then
-          echo "stopped" > "$RUN_DIR/state/$name"
+          echo "stopped" > "$RUN_DIR/state/$name" 2>/dev/null || true
           continue
         fi
 
@@ -232,7 +239,7 @@ main() {
           sleep "$restart_sec" 2>/dev/null || true
           service_start "$UNITS/$name.service"
         else
-          echo "exited" > "$RUN_DIR/state/$name"
+          echo "exited" > "$RUN_DIR/state/$name" 2>/dev/null || true
         fi
       fi
     done
@@ -1462,6 +1469,19 @@ RUN chmod +x /ivt/os/init /usr/local/bin/systemctl /usr/local/bin/service /usr/l
     echo 'root ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/root && \
     chmod 0440 /etc/sudoers.d/root
 
+# ==========================================
+# RUNTIME STATE DIRECTORY PERMISSIONS  (FIX)
+# ==========================================
+# Coolify / Kubernetes frequently mount a volume at /home/container/.ivt
+# owned by root or an arbitrary UID.  The image's ownership is then masked
+# and the container process can no longer write machine-id / boot-id,
+# causing:  /ivt/os/init: ...: Permission denied  -> exit 1 -> crash loop.
+#
+# Make the directory world-writable at build time so any UID can write it.
+# The entrypoint re-applies this at runtime to survive volume mounts.
+RUN mkdir -p /home/container/.ivt/run /home/container/.ivt/log \
+    && chmod -R 777 /home/container/.ivt
+
 WORKDIR /home/container
 
 EXPOSE 22 8080 8081
@@ -1469,21 +1489,23 @@ EXPOSE 22 8080 8081
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -sf http://127.0.0.1:8080/health || exit 1
 
 # ==========================================
-# ENTRYPOINT (FIXED)
+# ENTRYPOINT  (permission-safe)
 # ==========================================
-# Was: 'exec /ivt/os/init "$@"' — that forked api.py under a bash PID 1
-#      which never reaped children, leaving port 8080 intermittently unbound
-#      and triggering Coolify's "Application port could not be opened".
-#
-# Now: api.py is PID 1 directly.  sshd and ivt-link-master start as
-#      background children of the shell, which then execs into api.py.
-#      No fork, no zombie, no restart gap, port bound once and kept bound.
+# Runs api.py as PID 1 (no fork, no zombie, no restart gap).  sshd and
+# ivt-link-master are started as background children.  The chmod line
+# below re-applies write permissions on the .ivt directory at container
+# start, which is what fixes the "Permission denied" crash when a volume
+# is mounted over that path.
 
 RUN printf '%s\n' \
   '#!/bin/sh' \
   'set -e' \
   'echo "[ivt] container starting..."' \
-  'mkdir -p /run/sshd /var/run/sshd /home/container/.ivt/log' \
+  'mkdir -p /run/sshd /var/run/sshd /home/container/.ivt/log \' \
+  '         /home/container/.ivt/run/ctrl /home/container/.ivt/run/pids \' \
+  '         /home/container/.ivt/run/state /home/container/.ivt/run/manual \' \
+  '         /home/container/.ivt/run/link' \
+  'chmod -R 777 /home/container/.ivt 2>/dev/null || true' \
   'ssh-keygen -A >/dev/null 2>&1 || true' \
   '/usr/sbin/sshd' \
   '/opt/ivt-venv/bin/python /ivt/os/ivt-link-master.py > /home/container/.ivt/log/ivt-link-master.log 2>&1 &' \
