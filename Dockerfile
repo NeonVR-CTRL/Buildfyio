@@ -58,18 +58,14 @@ TARGETS=/etc/ivt/targets
 LOG=/home/container/.ivt/log
 TARGET_FILE=/etc/ivt/default.target
 
-# --- permission-safe bootstrap -------------------------------------------
-# If a volume is mounted over /home/container/.ivt (Coolify/K8s do this),
-# the mounted dir can be owned by root or a different UID and we lose write
-# access.  Never let that crash the init: fall back gracefully.
+# --- permission-safe bootstrap (never fatal on unwritable volumes) -------
 mkdir -p "$RUN_DIR"/{ctrl,pids,state,manual,link} "$LOG" /run/sshd /var/run/sshd 2>/dev/null || true
 chmod -R 777 /home/container/.ivt 2>/dev/null || true
-
 ssh-keygen -A >/dev/null 2>&1 || true
 cat /proc/sys/kernel/random/uuid > "$RUN_DIR/machine-id" 2>/dev/null || true
 cat /proc/sys/kernel/random/uuid > "$RUN_DIR/boot-id"    2>/dev/null || true
 date +%s > "$RUN_DIR/boottime" 2>/dev/null || true
-# ------------------------------------------------------------------------
+# -------------------------------------------------------------------------
 
 declare -A PIDS=()
 declare -A RESTART=()
@@ -1202,8 +1198,6 @@ async def terminal(request):
             "resumed": mode == "resume"
         })
 
-        # Replay buffered output on BOTH first login and resume.
-        # Without this, the terminal looks empty even when SSH connected.
         await session.replay(ws)
 
         async for message in ws:
@@ -1248,7 +1242,6 @@ async def terminal(request):
             await ws.send_json({"type": "error", "message": str(exc)[:500]})
 
     finally:
-        # A browser disconnect must NOT kill the SSH process.
         if session is not None and session.ws is ws:
             session.ws = None
         prune_sessions()
@@ -1470,7 +1463,7 @@ RUN chmod +x /ivt/os/init /usr/local/bin/systemctl /usr/local/bin/service /usr/l
     chmod 0440 /etc/sudoers.d/root
 
 # ==========================================
-# RUNTIME STATE DIRECTORY PERMISSIONS  (FIX)
+# RUNTIME STATE DIRECTORY PERMISSIONS  (FIX 1)
 # ==========================================
 # Coolify / Kubernetes frequently mount a volume at /home/container/.ivt
 # owned by root or an arbitrary UID.  The image's ownership is then masked
@@ -1486,30 +1479,89 @@ WORKDIR /home/container
 
 EXPOSE 22 8080 8081
 
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -sf http://127.0.0.1:8080/health || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD curl -sf http://127.0.0.1:8080/health || exit 1
 
 # ==========================================
-# ENTRYPOINT  (permission-safe)
+# ENTRYPOINT  (FIX 2 — non-fatal everything except api.py)
 # ==========================================
-# Runs api.py as PID 1 (no fork, no zombie, no restart gap).  sshd and
-# ivt-link-master are started as background children.  The chmod line
-# below re-applies write permissions on the .ivt directory at container
-# start, which is what fixes the "Permission denied" crash when a volume
-# is mounted over that path.
+# The previous entrypoint used `set -e` and `/usr/sbin/sshd` unguarded.
+# If sshd failed to start (non-root user, port 22 already bound, no host
+# keys, K8s securityContext, etc.) the whole container exited 1 BEFORE
+# api.py ever started — which is the "Container crashed 2x - exit 1"
+# you are seeing now.
+#
+# This entrypoint:
+#   * never uses `set -e`
+#   * starts sshd only if it can (|| true) and logs the failure
+#   * starts ivt-link-master only if it can (|| true)
+#   * chmods /home/container/.ivt (tolerating read-only volumes)
+#   * prints uid / mounts / writability so the runtime log tells you
+#     exactly what is wrong if it ever fails again
+#   * always ends in `exec ... api.py` so api.py is PID 1
 
-RUN printf '%s\n' \
-  '#!/bin/sh' \
-  'set -e' \
-  'echo "[ivt] container starting..."' \
-  'mkdir -p /run/sshd /var/run/sshd /home/container/.ivt/log \' \
-  '         /home/container/.ivt/run/ctrl /home/container/.ivt/run/pids \' \
-  '         /home/container/.ivt/run/state /home/container/.ivt/run/manual \' \
-  '         /home/container/.ivt/run/link' \
-  'chmod -R 777 /home/container/.ivt 2>/dev/null || true' \
-  'ssh-keygen -A >/dev/null 2>&1 || true' \
-  '/usr/sbin/sshd' \
-  '/opt/ivt-venv/bin/python /ivt/os/ivt-link-master.py > /home/container/.ivt/log/ivt-link-master.log 2>&1 &' \
-  'exec /opt/ivt-venv/bin/python /ivt/os/api.py' \
-  > /entrypoint.sh && chmod +x /entrypoint.sh
+RUN cat > /entrypoint.sh << 'ENTRY_EOF'
+#!/bin/sh
+# NOTE: no "set -e". Every optional step is individually guarded.
+
+echo "[ivt] =================================================="
+echo "[ivt] container starting"
+echo "[ivt] uid=$(id -u) gid=$(id -g) user=$(id -un 2>/dev/null || echo unknown)"
+echo "[ivt] PORT=${PORT:-8080} LINK_PORT=${LINK_PORT:-8081}"
+echo "[ivt] mounts over /home/container:"
+(mount 2>/dev/null | grep -E " on /home/container" || true)
+ls -la /home/container 2>&1 | sed 's/^/[ivt]   /' | head -30
+echo "[ivt] =================================================="
+
+# ---- 1. required runtime dirs (non-fatal) ----
+mkdir -p /run/sshd /var/run/sshd 2>/dev/null || true
+mkdir -p \
+  /home/container/.ivt/log \
+  /home/container/.ivt/run/ctrl \
+  /home/container/.ivt/run/pids \
+  /home/container/.ivt/run/state \
+  /home/container/.ivt/run/manual \
+  /home/container/.ivt/run/link \
+  2>/dev/null || echo "[ivt] WARN: could not create .ivt/run subdirs"
+
+# ---- 2. re-apply permissions on .ivt (survives volume mounts) ----
+chmod -R 777 /home/container/.ivt 2>/dev/null \
+  || echo "[ivt] WARN: chmod .ivt failed (read-only or non-owned volume)"
+
+# ---- 3. prove writability so the runtime log is unambiguous ----
+if (echo test > /home/container/.ivt/run/.write_test) 2>/dev/null; then
+  echo "[ivt] OK   .ivt/run is writable"
+  rm -f /home/container/.ivt/run/.write_test
+else
+  echo "[ivt] WARN .ivt/run is NOT writable — api.py will still run, but terminal/service actions may fail"
+fi
+
+# ---- 4. sshd (optional, non-fatal) ----
+ssh-keygen -A >/dev/null 2>&1 || true
+/usr/sbin/sshd -D -e -p 22 >/tmp/sshd.log 2>&1 &
+SSHD_PID=$!
+sleep 1
+if kill -0 "$SSHD_PID" 2>/dev/null; then
+  echo "[ivt] sshd started (pid $SSHD_PID) — Web SSH will work"
+else
+  echo "[ivt] WARN sshd failed to start — terminal tab will be unavailable"
+  sed 's/^/[ivt] sshd: /' /tmp/sshd.log 2>/dev/null || true
+fi
+
+# ---- 5. ivt-link-master (optional, non-fatal) ----
+if [ -x /opt/ivt-venv/bin/python ]; then
+  /opt/ivt-venv/bin/python /ivt/os/ivt-link-master.py \
+    > /home/container/.ivt/log/ivt-link-master.log 2>&1 &
+  echo "[ivt] ivt-link-master started (pid $!)"
+else
+  echo "[ivt] ERROR /opt/ivt-venv/bin/python missing — venv broken"
+fi
+
+# ---- 6. main process: api.py as PID 1 ----
+echo "[ivt] exec api.py on 0.0.0.0:${PORT:-8080}"
+exec /opt/ivt-venv/bin/python -u /ivt/os/api.py
+ENTRY_EOF
+
+RUN chmod +x /entrypoint.sh
 
 ENTRYPOINT ["/entrypoint.sh"]
